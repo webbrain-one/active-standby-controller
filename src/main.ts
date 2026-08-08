@@ -28,29 +28,37 @@ const loop = async () => {
             const selectors = svc.spec.selector
             const { [podDesignationLabel]: _, ...ogSelectors } = selectors
 
-            // look at the eligible pods in our service's namespace
-            const eligiblePods = podCache.list(ns)
+            // look at all pods matching the service selector in our service's namespace
+            const allMatchingPods = podCache.list(ns)
                 .map(pod => pod as V1Pod)
-                .filter(pod => pod.status.phase === 'Running' && pod.status.containerStatuses.every(status => status.ready))
                 .filter(pod => {
                     const labels = pod.metadata.labels || {}
                     return Object.keys(ogSelectors).every(k => ogSelectors[k] === labels[k])
                 })
 
-            // if there isn't an active pod out there, promote the first one
-            if (!eligiblePods.some(pod => pod.metadata.labels[podDesignationLabel] === 'active') && eligiblePods.length > 0) {
-                const activePodName = eligiblePods[0].metadata.name
-                const res = await k8sApi.patchNamespacedPod(
-                    activePodName,
-                    ns,
-                    { metadata: { labels: { [podDesignationLabel]: 'active' } } },
-                ).catch(err => {
-                    console.info(`[${ns}] Failed to designate pod ${activePodName} as active for service ${svc.metadata.name}: ${err.body.code}`)
-                })
-                if (res) {
-                    console.info(`[${ns}] Designated pod ${activePodName} as active for service ${svc.metadata.name}`)
+            const eligiblePods = allMatchingPods.filter(pod => pod.status.phase === 'Running' && pod.status.containerStatuses.every(status => status.ready))
+
+            // choose the first eligible pod to be active
+            const activePod = eligiblePods[0]
+            const activePodName = activePod ? activePod.metadata.name : null
+
+            // ensure only the chosen pod has the active label
+            const updates = allMatchingPods.map(pod => {
+                const currentActive = (pod.metadata.labels || {})[podDesignationLabel] === 'active'
+                const shouldBeActive = pod.metadata.name === activePodName
+                if (currentActive !== shouldBeActive) {
+                    return k8sApi.patchNamespacedPod(
+                        pod.metadata.name,
+                        ns,
+                        { metadata: { labels: { [podDesignationLabel]: shouldBeActive ? 'active' : null } } },
+                    ).catch(err => {
+                        console.info(`[${ns}] Failed to patch pod ${pod.metadata.name} for service ${svc.metadata.name}: ${err.body.code}`)
+                    })
                 }
-            }
+                return Promise.resolve()
+            })
+
+            await Promise.all(updates)
 
             // add the pod designation label as a selector to our service if it doesn't exist so it can select our active pod
             if (selectors[podDesignationLabel] !== 'active') {
